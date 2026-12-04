@@ -9,7 +9,11 @@ from urllib.parse import parse_qs, urlparse
 from PIL import Image, ImageDraw, ImageFont
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.utils import ImageReader
+from reportlab import rl_config
 from reportlab.pdfgen import canvas
+
+# Store image data as raw zlib (no ASCII85): ~20% smaller PDF and less memory.
+rl_config.useA85 = 0
 
 
 RECORDS = Path(os.environ.get("PANGPANG_RECORDS_JSON", "data/records.json"))
@@ -435,8 +439,29 @@ def draw_record(draw, links, record, y):
 
 
 OUT.parent.mkdir(parents=True, exist_ok=True)
-pdf = canvas.Canvas(str(OUT), pagesize=landscape(A4))
-page_images = []
+# Write to a temp file first so a crash never leaves a half-written PDF behind.
+TMP_OUT = OUT.with_name(OUT.name + ".partial")
+pdf = canvas.Canvas(str(TMP_OUT), pagesize=landscape(A4))
+# Low memory: each page image is drawn, handed to the PDF (as compressed data) and freed
+# right away, instead of keeping every raw page image in memory until the end (~650MB
+# for ~300 records and got the process killed on the 512MB Render instance).
+page_tmp = tempfile.TemporaryDirectory()
+page_count = 0
+
+
+def flush_page(image, links):
+    global page_count
+    if page_count:
+        pdf.showPage()
+    path = Path(page_tmp.name) / f"page_{page_count}.png"
+    image.save(path)
+    pdf.drawImage(ImageReader(str(path)), 0, 0, width=PAGE_W_PT, height=PAGE_H_PT)
+    for url, x1, y1, x2, y2 in links:
+        pdf.linkURL(url, (x1, y1, x2, y2), relative=0, thickness=0, color=None)
+    image.close()
+    path.unlink(missing_ok=True)
+    page_count += 1
+
 
 image, draw, links = new_page()
 draw_header(draw)
@@ -450,7 +475,8 @@ for record in records:
     needs_date = date_title(record) != last_date
     needed = CARD_H + GAP + (DATE_H if needs_date else 0)
     if y + needed > PAGE_H - 54:
-        page_images.append((image, links))
+        flush_page(image, links)
+        del image, draw
         image, draw, links = new_page()
         draw_header(draw)
         y = HEADER_H
@@ -465,17 +491,9 @@ for record in records:
     draw_record(draw, links, record, y)
     y += CARD_H + GAP
 
-page_images.append((image, links))
-
-with tempfile.TemporaryDirectory() as tmp:
-    for index, (image, links) in enumerate(page_images):
-        path = Path(tmp) / f"page_{index}.png"
-        image.save(path)
-        pdf.drawImage(ImageReader(str(path)), 0, 0, width=PAGE_W_PT, height=PAGE_H_PT)
-        for url, x1, y1, x2, y2 in links:
-            pdf.linkURL(url, (x1, y1, x2, y2), relative=0, thickness=0, color=None)
-        if index < len(page_images) - 1:
-            pdf.showPage()
-
+flush_page(image, links)
+del image, draw
 pdf.save()
+page_tmp.cleanup()
+os.replace(TMP_OUT, OUT)
 print(OUT)

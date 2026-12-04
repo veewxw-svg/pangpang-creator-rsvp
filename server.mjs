@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -166,8 +166,7 @@ createServer(async (req, res) => {
 
     if (url.pathname === "/api/report.png") {
       const records = await readRecords();
-      await generateReportPng(records);
-      const body = await readFile(reportPath);
+      const body = await generateReportPng(records);
       writeCors(res, 200, {
         "Content-Type": "image/png",
         "Cache-Control": "no-store"
@@ -178,8 +177,7 @@ createServer(async (req, res) => {
 
     if (url.pathname === "/api/report.pdf") {
       const records = await readRecords();
-      await generateReportPdf(records);
-      const body = await readFile(reportPdfPath);
+      const body = await generateReportPdf(records);
       writeCors(res, 200, {
         "Content-Type": "application/pdf",
         "Cache-Control": "no-store",
@@ -383,15 +381,21 @@ async function writeState(key, value) {
     );
     return;
   }
-  await mkdir(dataDir, { recursive: true });
-  let state = {};
-  try {
-    state = JSON.parse(await readFile(statePath, "utf8"));
-  } catch {
-    state = {};
-  }
-  state[key] = value;
-  await writeFile(statePath, JSON.stringify(state, null, 2), "utf8");
+  // File mode: state.json holds every key, so serialize all writes and replace
+  // the file atomically (a reader never sees a half-written file).
+  await withLock("state-file", async () => {
+    await mkdir(dataDir, { recursive: true });
+    let state = {};
+    try {
+      state = JSON.parse(await readFile(statePath, "utf8"));
+    } catch {
+      state = {};
+    }
+    state[key] = value;
+    const tmpPath = `${statePath}.${process.pid}.tmp`;
+    await writeFile(tmpPath, JSON.stringify(state, null, 2), "utf8");
+    await rename(tmpPath, statePath);
+  });
 }
 
 function reportDateKey(date = new Date()) {
@@ -431,10 +435,12 @@ async function queueDailyChanges(highlightIds = []) {
   const ids = [...new Set((highlightIds || []).map(String).filter(Boolean))];
   if (!ids.length) return { queued: false, reason: "no changed records" };
   const key = "pendingDailyChanges";
-  const existing = Array.isArray(await readState(key, [])) ? await readState(key, []) : [];
-  const merged = [...new Set([...existing.map(String), ...ids])];
-  await writeState(key, merged);
-  return { queued: true, day: reportDateKey(), changedCount: merged.length };
+  return withLock(key, async () => {
+    const existing = Array.isArray(await readState(key, [])) ? await readState(key, []) : [];
+    const merged = [...new Set([...existing.map(String), ...ids])];
+    await writeState(key, merged);
+    return { queued: true, day: reportDateKey(), changedCount: merged.length };
+  });
 }
 
 function mergeRecords(existingRecords, incomingRecords) {
@@ -699,7 +705,11 @@ function duplicateMessage(record, existing) {
   return `重复提醒：${creator}${schedule ? ` · ${schedule}` : ""} 的相同记录已经存在，本次没有重复保存。`;
 }
 
-async function generateReportPng(records, highlightIds = []) {
+function generateReportPng(records, highlightIds = []) {
+  return withLock("report-script", () => runReportPng(records, highlightIds));
+}
+
+async function runReportPng(records, highlightIds = []) {
   await mkdir(outputDir, { recursive: true });
   const reportRecordsPath = await writeReportRecordsSnapshot(reportableRecords(records), "report-records-png.json");
   await runFile(pythonBin, [reportScript], {
@@ -709,12 +719,27 @@ async function generateReportPng(records, highlightIds = []) {
       PANGPANG_REPORT_OUT: reportPath,
       PANGPANG_HIGHLIGHT_IDS: highlightIds.join(",")
     },
-    maxBuffer: 1024 * 1024
+    maxBuffer: REPORT_SCRIPT_MAX_BUFFER,
+    timeout: REPORT_SCRIPT_TIMEOUT_MS,
+    killSignal: "SIGKILL"
+  }).catch((error) => {
+    throw reportScriptError("PNG report", error);
   });
+  return readFile(reportPath);
 }
 
-async function generateReportPdf(records, highlightIds = [], reportDate = readableReportDate()) {
+// All report scripts run one at a time: they share output files, and running the
+// PNG and PDF scripts together could push the 512MB instance over its limit.
+// Returns the generated file's bytes, read while still holding the lock.
+function generateReportPdf(records, highlightIds = [], reportDate = readableReportDate()) {
+  return withLock("report-script", () => runReportPdf(records, highlightIds, reportDate));
+}
+
+async function runReportPdf(records, highlightIds, reportDate) {
   await mkdir(outputDir, { recursive: true });
+  // Remove the previous report first, so a failed run can never re-send an old PDF.
+  await rm(reportPdfPath, { force: true });
+  await rm(`${reportPdfPath}.partial`, { force: true });
   const reportRecordsPath = await writeReportRecordsSnapshot(reportableRecords(records), "report-records-pdf.json");
   await runFile(pythonBin, [reportPdfScript], {
     env: {
@@ -724,8 +749,44 @@ async function generateReportPdf(records, highlightIds = [], reportDate = readab
       PANGPANG_HIGHLIGHT_IDS: highlightIds.join(","),
       PANGPANG_REPORT_DATE: reportDate
     },
-    maxBuffer: 1024 * 1024
+    maxBuffer: REPORT_SCRIPT_MAX_BUFFER,
+    timeout: REPORT_SCRIPT_TIMEOUT_MS,
+    killSignal: "SIGKILL"
+  }).catch((error) => {
+    throw reportScriptError("PDF report", error);
   });
+  return readFile(reportPdfPath);
+}
+
+const locks = new Map();
+
+// Tiny in-process mutex: calls with the same key run one after another.
+function withLock(key, fn) {
+  const previous = locks.get(key) || Promise.resolve();
+  const run = previous.catch(() => {}).then(fn);
+  locks.set(key, run.catch(() => {}));
+  return run;
+}
+
+const REPORT_SCRIPT_TIMEOUT_MS = 10 * 60 * 1000;
+// The scripts only print the output path; stderr is kept for error logs.
+const REPORT_SCRIPT_MAX_BUFFER = 4 * 1024 * 1024;
+// Resend allows ~40MB per email after base64; keep the raw PDF well under that.
+const MAX_PDF_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+// Turn an execFile failure into one readable line for the Render log:
+// exit code / signal (SIGKILL usually = out of memory) plus Python's stderr.
+function reportScriptError(label, error) {
+  const parts = [`${label} script failed`];
+  const firstLine = String(error?.message || "").split("\n")[0].trim();
+  if (firstLine) parts.push(firstLine);
+  if (error?.killed || error?.signal) parts.push(`signal=${error.signal || "unknown"}${error.signal === "SIGKILL" ? " (killed: out of memory or timeout)" : ""}`);
+  if (error?.code !== undefined && error?.code !== null) parts.push(`code=${error.code}`);
+  const stderr = String(error?.stderr || "").trim();
+  parts.push(stderr ? `stderr: ${stderr.slice(-4000)}` : "stderr: (empty)");
+  const wrapped = new Error(parts.join(" | "));
+  wrapped.cause = error;
+  return wrapped;
 }
 
 async function writeReportRecordsSnapshot(records, filename) {
@@ -734,21 +795,42 @@ async function writeReportRecordsSnapshot(records, filename) {
   return reportRecordsPath;
 }
 
-async function sendDailyReport({ force = false } = {}) {
+let dailyReportInFlight = null;
+
+// Only one daily report run at a time: the scheduler ticks every minute and the
+// PDF can take longer than that on a small instance.
+function sendDailyReport(options = {}) {
+  if (dailyReportInFlight) return dailyReportInFlight;
+  dailyReportInFlight = runDailyReport(options).finally(() => {
+    dailyReportInFlight = null;
+  });
+  return dailyReportInFlight;
+}
+
+async function runDailyReport({ force = false } = {}) {
   const day = reportDateKey();
   const lastSentDay = await readState("lastDailyReportDay", "");
   if (!force && lastSentDay === day) {
     return { ok: true, sent: false, reason: "already sent today", day };
   }
+  // Read the queued change ids first (under the queue lock), then the records:
+  // every id in this batch is then already in the records snapshot, so nothing
+  // gets marked as sent without actually being in this email.
+  const pendingRaw = await withLock("pendingDailyChanges", () => readState("pendingDailyChanges", []));
+  const pendingIds = Array.isArray(pendingRaw) ? [...new Set(pendingRaw.map(String).filter(Boolean))] : [];
   const records = await readRecords();
-  const pendingIds = Array.isArray(await readState("pendingDailyChanges", []))
-    ? [...new Set((await readState("pendingDailyChanges", [])).map(String).filter(Boolean))]
-    : [];
   const changedIds = reportableHighlightIds(records, pendingIds);
   const result = await sendDailyReportEmail(records, changedIds, day);
   if (result.sent) {
     await writeState("lastDailyReportDay", day);
-    await writeState("pendingDailyChanges", []);
+    // Only clear the changes this email covered; changes saved while it was
+    // being generated/sent stay queued for the next report.
+    const sentIds = new Set(pendingIds);
+    await withLock("pendingDailyChanges", async () => {
+      const current = await readState("pendingDailyChanges", []);
+      const remaining = (Array.isArray(current) ? current : []).map(String).filter((id) => id && !sentIds.has(id));
+      await writeState("pendingDailyChanges", remaining);
+    });
   }
   return { ok: true, day, changedCount: changedIds.length, ...result };
 }
@@ -764,9 +846,20 @@ async function sendDailyReportEmail(records, highlightIds = [], day = reportDate
   const hasChanges = highlightIds.length > 0;
   const summaryHtml = buildDailySummaryHtml(records, highlightIds);
   let pdf = null;
+  let pdfNote = "";
   if (hasChanges) {
-    await generateReportPdf(records, highlightIds, readableReportDate());
-    pdf = await readFile(reportPdfPath);
+    try {
+      pdf = await generateReportPdf(records, highlightIds, readableReportDate());
+      if (pdf.length > MAX_PDF_ATTACHMENT_BYTES) {
+        console.error(`Daily report PDF too large to attach: ${pdf.length} bytes`);
+        pdf = null;
+        pdfNote = "PDF 太大，这次没有附上；变动明细见下方。";
+      }
+    } catch (error) {
+      console.error("Daily report PDF generation failed, sending email without PDF:", error.message || error);
+      pdf = null;
+      pdfNote = "PDF 生成失败，这次没有附 PDF；变动明细见下方。";
+    }
   }
   const subject = hasChanges
     ? (process.env.NOTIFY_SUBJECT || `PangPang 博主探店预约日报 ${day}`)
@@ -779,11 +872,12 @@ async function sendDailyReportEmail(records, highlightIds = [], day = reportDate
     html: [
       "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1d1d1f\">",
       "<h2>PangPang 博主探店预约日报</h2>",
+      pdfNote ? `<p style="color:#d70015"><b>${escapeHtml(pdfNote)}</b></p>` : "",
       hasChanges
-        ? `<p>${day} 共有 ${highlightIds.length} 条变动，最新全局表 PDF 已附在邮件里。浅蓝=当天新增预约，浅绿=当天发帖更新，浅红=取消，浅橙=爽约。</p>`
+        ? `<p>${day} 共有 ${highlightIds.length} 条变动，${pdf ? "最新全局表 PDF 已附在邮件里" : "最新全局表 PDF 这次没有附上"}。浅蓝=当天新增预约，浅绿=当天发帖更新，浅红=取消，浅橙=爽约。</p>`
         : `<p>${day} 今天没有改变。</p>`,
       hasChanges ? summaryHtml : "",
-      hasChanges ? "<p>主页和帖子按钮放在 PDF 里，可直接点击打开。</p>" : "",
+      hasChanges && pdf ? "<p>主页和帖子按钮放在 PDF 里，可直接点击打开。</p>" : "",
       "</div>"
     ].join("")
   };
@@ -800,11 +894,15 @@ async function sendDailyReportEmail(records, highlightIds = [], day = reportDate
       "Authorization": `Bearer ${process.env.RESEND_API_KEY}`,
       "Content-Type": "application/json"
     },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(2 * 60 * 1000)
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) return { sent: false, status: response.status, result };
-  return { sent: true, result };
+  if (!response.ok) {
+    console.error("Daily report email rejected by Resend:", response.status, JSON.stringify(result).slice(0, 1000));
+    return { sent: false, status: response.status, result, pdfAttached: Boolean(pdf) };
+  }
+  return { sent: true, result, pdfAttached: Boolean(pdf), ...(pdfNote ? { pdfNote } : {}) };
 }
 
 function buildDailySummaryHtml(records, highlightIds = []) {
