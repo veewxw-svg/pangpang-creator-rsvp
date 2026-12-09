@@ -236,10 +236,20 @@ function useDatabase() {
 
 async function getDbPool() {
   if (!dbPoolPromise) {
-    dbPoolPromise = import("pg").then(({ Pool }) => new Pool({
-      connectionString: databaseUrl,
-      ssl: shouldUseDatabaseSsl(databaseUrl) ? { rejectUnauthorized: false } : false
-    }));
+    dbPoolPromise = import("pg").then(({ Pool }) => {
+      const pool = new Pool({
+        connectionString: databaseUrl,
+        ssl: shouldUseDatabaseSsl(databaseUrl) ? { rejectUnauthorized: false } : false
+      });
+      // 2026-12-09：数据库重启/维护时，空闲连接会报错；不处理会让整个进程崩溃。只记日志，下次查询自动重连。
+      pool.on("error", (error) => {
+        console.error("Postgres idle client error:", error?.message || error);
+      });
+      return pool;
+    }).catch((error) => {
+      dbPoolPromise = undefined;
+      throw error;
+    });
   }
   return dbPoolPromise;
 }
@@ -273,7 +283,12 @@ async function ensureDbReady() {
         )
       `);
       await migrateFileRecordsToDatabase();
-    })();
+    })().catch((error) => {
+      // 2026-12-09：以前失败一次就把失败结果永久缓存，数据库恢复后网站仍一直报
+      // "the database system is shutting down"，必须重启服务。现在失败后清掉，下次请求重试。
+      dbReadyPromise = undefined;
+      throw error;
+    });
   }
   return dbReadyPromise;
 }
@@ -283,7 +298,14 @@ async function migrateFileRecordsToDatabase() {
   if (!fileRecords.length) return;
   const dbRecords = await readDbRecordsRaw();
   if (dbRecords.length) return;
-  await writeDbRecordsRaw(fileRecords);
+  // 2026-12-09：部署时两个都带这把锁的实例可能同时迁移；加事务级锁，锁内再判一次空表，避免旧文件覆盖新数据。
+  const table = quoteIdentifier(recordsTable);
+  await withDbTransaction(async (client) => {
+    await client.query("select pg_advisory_xact_lock(hashtext($1))", [`migrate:${table}`]);
+    const check = await client.query(`select 1 from ${table} limit 1`);
+    if (check.rows.length) return;
+    await insertDbRecords(client, fileRecords);
+  });
 }
 
 async function readDbRecords() {
@@ -304,26 +326,47 @@ async function writeDbRecords(records) {
 }
 
 async function writeDbRecordsRaw(records) {
+  await withDbTransaction((client) => insertDbRecords(client, records));
+}
+
+async function insertDbRecords(client, records) {
   const cleanRecords = Array.isArray(records) ? records.filter((record) => record && record.id) : [];
-  const pool = await getDbPool();
   const table = quoteIdentifier(recordsTable);
+  for (const record of cleanRecords) {
+    await client.query(
+      `insert into ${table} (id, data, updated_at)
+       values ($1, $2::jsonb, now())
+       on conflict (id) do update set data = excluded.data, updated_at = now()`,
+      [String(record.id), JSON.stringify(record)]
+    );
+  }
+}
+
+// 2026-12-09：借出的连接不受 pool.on("error") 保护，断线时会让进程崩溃；
+// 借用期间单独监听，出错时 release(error) 让连接池丢掉这条坏连接。提交失败不自动重放。
+async function withDbTransaction(work) {
+  const pool = await getDbPool();
   const client = await pool.connect();
+  let clientError = null;
+  const onClientError = (error) => {
+    clientError = error;
+    console.error("Postgres client error during transaction:", error?.message || error);
+  };
+  client.on("error", onClientError);
+  let releaseError;
   try {
     await client.query("begin");
-    for (const record of cleanRecords) {
-      await client.query(
-        `insert into ${table} (id, data, updated_at)
-         values ($1, $2::jsonb, now())
-         on conflict (id) do update set data = excluded.data, updated_at = now()`,
-        [String(record.id), JSON.stringify(record)]
-      );
-    }
+    const result = await work(client);
     await client.query("commit");
+    if (clientError) releaseError = clientError;
+    return result;
   } catch (error) {
+    releaseError = clientError || error;
     await client.query("rollback").catch(() => {});
     throw error;
   } finally {
-    client.release();
+    client.removeListener("error", onClientError);
+    client.release(releaseError);
   }
 }
 
