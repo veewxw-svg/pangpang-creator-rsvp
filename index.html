@@ -1054,6 +1054,37 @@
       transform: translateX(-50%) translateY(0);
     }
 
+    /* 2026-12-09：保存失败必须醒目报错，不能像以前只闪一下 "HTTP 404" */
+    .save-error-banner {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 50;
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      justify-content: space-between;
+      padding: 14px 16px;
+      background: var(--red);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      line-height: 1.45;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, .25);
+    }
+    .save-error-banner.hidden { display: none; }
+    .save-error-banner button {
+      flex: none;
+      border: 1px solid #fff;
+      background: transparent;
+      color: #fff;
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-weight: 600;
+    }
+    .status-line.error { color: var(--red); font-weight: 700; }
+
     @media (max-width: 860px) {
       .app { padding: 0 14px 28px; }
       .hero { padding-top: 36px; }
@@ -1282,6 +1313,7 @@
     </div>
   </div>
   <div class="toast" id="toast"></div>
+  <div class="save-error-banner hidden" id="saveErrorBanner" role="alert" aria-live="assertive"><span id="saveErrorText"></span><button type="button" id="saveErrorClose">知道了</button></div>
 
   <script type="module">
     import {
@@ -1590,7 +1622,8 @@
           blockDuplicateSubmission(record, duplicate);
           return;
         }
-        const previousRecords = state.records;
+        // 2026-12-09：必须复制数组；以前直接引用，下面 unshift 改的是同一个数组，失败“撤回”后记录仍留在列表里，像是存上了。
+        const previousRecords = state.records.slice();
         if (editingId) {
           state.records = state.records
             .filter((item) => !sourcePostId || String(item.id || "") !== String(sourcePostId))
@@ -2120,7 +2153,11 @@
         const isDatabaseStorage = data.storage === "database";
         if (!Array.isArray(data.records) || !data.records.length) {
           if (state.records.length && !isDatabaseStorage) {
-            await saveRecords({ silent: true, legacyImport: true });
+            const importResult = await saveRecords({ silent: true, legacyImport: true });
+            if (importResult?.ok === false) {
+              showSaveError(importResult.message || "没有保存！本机记录没能同步到后台，请截图告诉 Vee。");
+              return;
+            }
             statusLine.textContent = "已把本机记录同步到后台";
           } else if (isDatabaseStorage) {
             state.records = [];
@@ -2138,13 +2175,22 @@
           .map((record) => withWorkflow(withSocialIdentity(record)));
         localStorage.setItem(KEY, JSON.stringify(state.records));
         if (!isDatabaseStorage && state.records.length !== serverRecords.length) {
-          await saveRecords({ silent: true });
+          const syncResult = await saveRecords({ silent: true });
+          if (syncResult?.ok === false) {
+            render();
+            showSaveError(syncResult.message || "没有保存！本机记录没能同步到后台，请截图告诉 Vee。");
+            return;
+          }
         }
         render();
         statusLine.textContent = isDatabaseStorage ? "已连接数据库记录" : "已连接后台记录";
         refreshPostMetricsOnOpen();
       } catch {
-        statusLine.textContent = "现在使用本机浏览器记录；如需多人共用，请保持后台服务开启";
+        if (location.protocol.startsWith("http")) {
+          showSaveError("连不上后台数据库：现在看到的是这台设备上的旧记录，新登记和修改都存不进去。请先别登记，截图告诉 Vee。");
+        } else {
+          statusLine.textContent = "现在使用本机浏览器记录；如需多人共用，请保持后台服务开启";
+        }
       }
     }
 
@@ -2152,10 +2198,15 @@
       const targets = state.records.filter((item) => item.postUrl && normalizeStatus(item.status) === "已发布");
       if (!targets.length) return;
       const changedRecords = [];
+      // 2026-12-09：刷新不再原地改页面上的记录。先在副本上改，后台存成功后才把刷新字段合并进当前记录；
+      // 失败就什么都不动，避免没存上的数据留在页面上，也避免覆盖刷新期间人工保存的修改。
+      const refreshedFields = new Map();
       statusLine.textContent = `已连接后台记录，正在刷新 ${targets.length} 条帖子数据...`;
-      for (const record of targets) {
-        const resolved = await resolveProfileUrl(record.postUrl);
+      for (const original of targets) {
+        const resolved = await resolveProfileUrl(original.postUrl);
         if (!resolved.ok) continue;
+        const record = { ...original };
+        const changedFields = {};
         let recordChanged = false;
         const updates = {
           creatorId: resolved.creatorId || record.creatorId || "",
@@ -2174,13 +2225,37 @@
           const canClear = key === "postPublishedAt" || key === "postDateText";
           if ((value || canClear) && record[key] !== value) {
             record[key] = value;
+            changedFields[key] = value;
             recordChanged = true;
           }
         });
-        if (recordChanged) changedRecords.push(record);
+        if (recordChanged) {
+          refreshedFields.set(String(record.id || ""), { postUrl: original.postUrl, fields: changedFields });
+        }
       }
+      // 抓取期间人工可能已修改并保存记录：发送时以“当前”记录为底，只叠加刷新字段；帖子链接变了就不套用。
+      const applyRefresh = (item) => {
+        const entry = refreshedFields.get(String(item.id || ""));
+        if (!entry || item.postUrl !== entry.postUrl) return null;
+        return { ...item, ...entry.fields };
+      };
+      state.records.forEach((item) => {
+        const merged = applyRefresh(item);
+        if (merged) changedRecords.push(merged);
+      });
       if (changedRecords.length) {
-        await saveRecords({ records: changedRecords, silent: true });
+        const refreshResult = await saveRecords({ records: changedRecords, silent: true });
+        if (refreshResult?.ok === false) {
+          showSaveError(refreshResult.message || "没有保存！帖子数据刷新后没能存进后台，请截图告诉 Vee。");
+          return;
+        }
+        const savedIds = new Set(changedRecords.map((item) => String(item.id || "")));
+        state.records = state.records.map((item) => {
+          if (!savedIds.has(String(item.id || ""))) return item;
+          const entry = refreshedFields.get(String(item.id || ""));
+          return entry && item.postUrl === entry.postUrl ? { ...item, ...entry.fields } : item;
+        });
+        localStorage.setItem(KEY, JSON.stringify(state.records));
         render();
         statusLine.textContent = "已自动刷新帖子数据";
       } else {
@@ -2638,13 +2713,21 @@
         btn.addEventListener("click", async () => {
           const record = state.records.find((item) => item.id === btn.dataset.restore);
           if (record) {
+            const restoreSnapshot = JSON.parse(JSON.stringify(record));
             record.status = "新增";
             record.cancelReason = "";
             record.cancelledAt = "";
             record.archived = false;
             record.createdAt = new Date().toISOString();
             record.highlightUntil = Date.now() + 72 * 60 * 60 * 1000;
-            await saveRecords({ records: [record], highlightIds: [record.id] });
+            const restoreResult = await saveRecords({ records: [record], highlightIds: [record.id] });
+            if (restoreResult?.ok === false) {
+              state.records = state.records.map((item) => item.id === restoreSnapshot.id ? restoreSnapshot : item);
+              localStorage.setItem(KEY, JSON.stringify(state.records));
+              render();
+              showSaveError(restoreResult.message || "没有保存！恢复预约失败，请稍后再试。");
+              return;
+            }
             render();
             showToast("已恢复为有效预约");
           }
@@ -2674,6 +2757,7 @@
         return;
       }
       const archived = reason === "填错" || reason === "改约";
+      const cancelSnapshot = JSON.parse(JSON.stringify(record));
       record.status = reason === "爽约" ? "爽约" : "取消";
       record.cancelReason = reason;
       record.archived = archived;
@@ -2681,11 +2765,18 @@
       record.createdAt = new Date().toISOString();
       record.highlightUntil = archived ? 0 : Date.now() + 72 * 60 * 60 * 1000;
       closeCancelDialog();
-      await saveRecords({
+      const cancelResult = await saveRecords({
         records: [record],
         silent: archived,
         highlightIds: archived ? [] : [record.id]
       });
+      if (cancelResult?.ok === false) {
+        state.records = state.records.map((item) => String(item.id || "") === String(cancelSnapshot.id || "") ? cancelSnapshot : item);
+        localStorage.setItem(KEY, JSON.stringify(state.records));
+        render();
+        showSaveError(cancelResult.message || "没有保存！取消/改约没有存进系统，请稍后再试。");
+        return;
+      }
       render();
       statusLine.textContent = archived
         ? `已${reason === "填错" ? "作废" : "标记改约"}并隐藏：${displayCreatorName(record)}`
@@ -2927,6 +3018,14 @@
         state.inlineEditError = saveResult.message || `重复提醒：${displayCreatorName(serverDuplicate || updated)} 的相同记录已经存在，本次没有保存。`;
         showToast("重复信息，未保存");
         render();
+        return;
+      }
+      if (saveResult?.ok === false) {
+        state.records = previousRecords;
+        localStorage.setItem(KEY, JSON.stringify(state.records));
+        state.inlineEditError = saveResult.message || "没有保存！修改没有存进系统，请稍后再试。";
+        render();
+        showSaveError(state.inlineEditError);
         return;
       }
 
@@ -3509,7 +3608,9 @@
             removeIds: options.removeIds || []
           })
         });
-        const data = await response.json().catch(() => ({}));
+        const rawText = await response.text().catch(() => "");
+        let data = {};
+        try { data = rawText ? JSON.parse(rawText) : {}; } catch { data = {}; }
         if (!response.ok) {
           if (response.status === 409 || data.error === "DUPLICATE_RECORD") {
             return {
@@ -3519,18 +3620,43 @@
               message: data.message || "重复信息，本次没有保存。"
             };
           }
+          const detail = data.message || String(rawText || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) || `HTTP ${response.status}`;
+          const message = response.status === 422 && data.message
+            ? data.message
+            : `没有保存！后台出错（HTTP ${response.status}：${detail}）。这次的内容没有存进系统，请稍后再试；一直不行请截图告诉 Vee。`;
+          if (response.status !== 422) showSaveError(message);
           return {
             ok: false,
             status: response.status,
             error: data.error || "REQUEST_REJECTED",
-            message: data.message || `HTTP ${response.status}`
+            message
           };
         }
+        hideSaveError();
         return { ok: true, data };
       } catch {
-        // Local storage remains the fallback when the backend is offline.
-        return { ok: true, storage: "local" };
+        // 2026-12-09：以前连不上后台时当作“已保存”（只存在本机浏览器），之后一刷新就丢了。现在明确报失败。
+        const message = "没有保存！连不上后台（网络或服务器问题）。这次的内容没有存进系统，请检查网络后再试；一直不行请截图告诉 Vee。";
+        showSaveError(message);
+        return { ok: false, status: 0, error: "NETWORK_ERROR", message };
       }
+    }
+
+    function showSaveError(message) {
+      const banner = $("saveErrorBanner");
+      if (banner) {
+        $("saveErrorText").textContent = message;
+        banner.classList.remove("hidden");
+      }
+      if (typeof statusLine !== "undefined" && statusLine) {
+        statusLine.textContent = message;
+        statusLine.classList.add("error");
+      }
+    }
+
+    function hideSaveError() {
+      $("saveErrorBanner")?.classList.add("hidden");
+      if (typeof statusLine !== "undefined" && statusLine) statusLine.classList.remove("error");
     }
 
     async function fetchBackendRecord(id) {
@@ -3547,6 +3673,8 @@
         return null;
       }
     }
+
+    $("saveErrorClose")?.addEventListener("click", () => $("saveErrorBanner")?.classList.add("hidden"));
 
     function showToast(message) {
       const toast = $("toast");
